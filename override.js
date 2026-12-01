@@ -159,48 +159,62 @@ void main() {
   // ---------- MediaPipe Face Mesh（メイク用ランドマーク） ----------
 
   let landmarkerPromise = null;
+  // GPU のプロセスが落ちると、顔の検出の WebGL が失われて戻らない。その時は作り直して、これを1つ増やす。
+  // 各パイプラインは render で増えたのに気づいたら、持っている顔の検出を捨てて取り直す
+  let landmarkerGen = 0;
+  // Trusted Types のポリシーと console の包みは、作り直しでは繰り返さない（ページの中で1回だけ）
+  let mediapipePrepared = false;
   function getLandmarker() {
     if (!settings.__base) return null;
     if (!landmarkerPromise) {
       const base = settings.__base;
-      // Meet は Trusted Types を強制していて、MediaPipe 内部の script 読み込みが
-      // 文字列 URL のままだと弾かれる。default ポリシーを用意して、
-      // この拡張のリソース URL に限り通す（それ以外は従来どおりブロック）
-      if (window.trustedTypes && trustedTypes.createPolicy) {
-        try {
-          trustedTypes.createPolicy('default', {
-            createScriptURL: (url) => {
-              if (url.startsWith(base)) return url;
-              throw new TypeError('blocked by Simple Makeup Filter default policy: ' + url);
+      const gen = landmarkerGen;
+      if (!mediapipePrepared) {
+        mediapipePrepared = true;
+        // Meet は Trusted Types を強制していて、MediaPipe 内部の script 読み込みが
+        // 文字列 URL のままだと弾かれる。default ポリシーを用意して、
+        // この拡張のリソース URL に限り通す（それ以外は従来どおりブロック）
+        if (window.trustedTypes && trustedTypes.createPolicy) {
+          try {
+            trustedTypes.createPolicy('default', {
+              createScriptURL: (url) => {
+                if (url.startsWith(base)) return url;
+                throw new TypeError('blocked by Simple Makeup Filter default policy: ' + url);
+              }
+            });
+          } catch (e) {
+            // 既に default ポリシーが存在する／CSP がポリシー名を制限している場合
+            console.warn('[Simple Makeup Filter] Trusted Types ポリシー作成失敗:', e);
+          }
+        }
+        // MediaPipe は内部ログ（W0612... / INFO: ... / xxx.cc:NN）を console.error/warn で
+        // 吐くため、chrome://extensions に「エラー」として集計されてしまう。
+        // そのパターンのみ debug に格下げし、本物のエラーはそのまま通す
+        // MediaPipe のログだけに厳密マッチさせる（Meet 本来のログを巻き込まないように）:
+        // 例 "W0612 17:24:13.735000 1880752 face_landmarker_graph.cc:180] ..." / "INFO: Created TensorFlow ..."
+        const isMediapipeLog = (a) =>
+          typeof a === 'string' &&
+          (/^[WIEF]\d{4} \d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\S+\.(cc|h):\d+\]/.test(a) || /^INFO: /.test(a));
+        for (const level of ['error', 'warn']) {
+          const orig = console[level].bind(console);
+          console[level] = (...args) => {
+            if (isMediapipeLog(args[0])) {
+              console.debug(...args);
+            } else {
+              orig(...args);
             }
-          });
-        } catch (e) {
-          // 既に default ポリシーが存在する／CSP がポリシー名を制限している場合
-          console.warn('[Simple Makeup Filter] Trusted Types ポリシー作成失敗:', e);
+          };
         }
       }
-      // MediaPipe は内部ログ（W0612... / INFO: ... / xxx.cc:NN）を console.error/warn で
-      // 吐くため、chrome://extensions に「エラー」として集計されてしまう。
-      // そのパターンのみ debug に格下げし、本物のエラーはそのまま通す
-      // MediaPipe のログだけに厳密マッチさせる（Meet 本来のログを巻き込まないように）:
-      // 例 "W0612 17:24:13.735000 1880752 face_landmarker_graph.cc:180] ..." / "INFO: Created TensorFlow ..."
-      const isMediapipeLog = (a) =>
-        typeof a === 'string' &&
-        (/^[WIEF]\d{4} \d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+\S+\.(cc|h):\d+\]/.test(a) || /^INFO: /.test(a));
-      for (const level of ['error', 'warn']) {
-        const orig = console[level].bind(console);
-        console[level] = (...args) => {
-          if (isMediapipeLog(args[0])) {
-            console.debug(...args);
-          } else {
-            orig(...args);
-          }
-        };
-      }
+      // MediaPipe に自分の canvas を渡して、その WebGL が失われた合図を受け取る。
+      // MediaPipe は合図で preventDefault を呼ばないので、Chrome はこの WebGL を戻さない。
+      // 失われた後の detectForVideo は例外を出さずに「顔なし」を返し続けるので、作り直す
+      const mpCanvas = new OffscreenCanvas(1, 1);
       landmarkerPromise = import(base + 'vendor/vision_bundle.mjs')
         .then(({ FilesetResolver, FaceLandmarker }) =>
           FilesetResolver.forVisionTasks(base + 'vendor/wasm').then((fileset) =>
             FaceLandmarker.createFromOptions(fileset, {
+              canvas: mpCanvas,
               baseOptions: {
                 modelAssetPath: base + 'vendor/face_landmarker.task',
                 delegate: 'GPU'
@@ -210,6 +224,19 @@ void main() {
             })
           )
         )
+        .then((lm) => {
+          mpCanvas.addEventListener('webglcontextlost', () => {
+            try {
+              lm.close();
+            } catch (e) {
+              console.warn('[Simple Makeup Filter] 失われた顔の検出の後始末に失敗:', e);
+            }
+            if (gen !== landmarkerGen) return;
+            landmarkerPromise = null;
+            landmarkerGen++;
+          });
+          return lm;
+        })
         .catch((e) => {
           console.warn('[Simple Makeup Filter] Face Mesh 初期化失敗（メイク無効、美肌は動作）:', e);
           return null;
@@ -1298,6 +1325,9 @@ void main() {
       if (!running) return;
       try {
         GLS = createGL(glCanvas);
+        // GPU のプロセスが落ちて Chrome が戻した後は、この canvas を drawImage で写すと透明になる
+        // （WebGL の中では描けている。Chrome の中の理由は分からない）。大きさを同じ値で設定し直すと写せるようになる
+        glCanvas.width = glCanvas.width;
         GLS.gl.viewport(0, 0, glCanvas.width || 1, glCanvas.height || 1);
       } catch (e) {
         console.warn('[Simple Makeup Filter] WebGL 復元に失敗:', e);
@@ -1311,6 +1341,7 @@ void main() {
 
     let landmarker = null;
     let landmarkerRequested = false;
+    let landmarkerGenSeen = landmarkerGen;
     let lastVideoTime = -1;
     let landmarks = null;
 
@@ -1421,9 +1452,18 @@ void main() {
            settings.noseA > 0 || settings.jawA > 0 ||
            settings.hiA > 0 || settings.hiCheekA > 0 || settings.hiChinA > 0 ||
            anyGuideOn());
+        // 顔の検出が作り直されたら（getLandmarker の landmarkerGen）、持っているものを捨てて取り直す
+        if (landmarkerGenSeen !== landmarkerGen) {
+          landmarkerGenSeen = landmarkerGen;
+          landmarker = null;
+          landmarkerRequested = false;
+          landmarks = null;
+        }
         if (makeupOn && !landmarkerRequested && settings.__base) {
           landmarkerRequested = true;
-          getLandmarker().then((l) => { landmarker = l; });
+          const gen = landmarkerGen;
+          // 待っている間に作り直されたら、古い顔の検出は受け取らない
+          getLandmarker().then((l) => { if (gen === landmarkerGen) landmarker = l; });
         }
         if (makeupOn && landmarker) {
           if (video.currentTime !== lastVideoTime) {
